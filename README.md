@@ -1,136 +1,52 @@
-# Unofficial Patents MCP Server
+# Patents MCP server
 
-A MCP Server for accessing patent data from multiple sources including the United States Patent and Trademark Office (USPTO) and Google Patents. This server provides access to:
+This [OpenPharma fork](https://github.com/openpharma-org/patents-mcp) exposes eight read-only tools over MCP stdio. Patent Public Search works without a key. The USPTO Open Data Portal and Google BigQuery need separate configuration.
 
-- **USPTO Patent Public Search** - Full-text search and document retrieval through the [Patent Public Search](https://www.uspto.gov/patents/search/patent-public-search) API
-- **USPTO Open Data Portal (ODP)** - Metadata, continuity, and assignment data through the [ODP API](https://data.uspto.gov/home)
-- **Google Patents** - Access to 90M+ patent publications from 17+ countries via Google BigQuery
+## Setup
 
-## Features
+Install Python 3.15 and uv. From this directory run the following commands.
 
-This server provides tools for:
-
-1. **Patent Search** - Search for patents and patent applications
-2. **Full Text Documents** - Get complete text of patents including claims, description, etc.
-3. **PDF Downloads** - Download patents as PDF files. (But Claude Desktop doesn't support this as a client currently.)
-4. **Metadata** - Access patent bibliographic information, assignments, and litigation data
-
-## API Sources
-
-This server interacts with three patent data sources:
-
-- **ppubs.uspto.gov** - For full text document access, PDF downloads, and advanced search
-- **api.uspto.gov** - For metadata, continuity information, transactions, and assignments
-- **Google Patents (BigQuery)** - For searching 90M+ patent publications across US, EP, WO, JP, CN, KR, GB, DE, FR, CA, AU and more
-
-## API Key Setup
-
-### USPTO Open Data Portal API Key
-
-To use the api.uspto.gov tools, you need to obtain an Open Data Portal (ODP) API key:
-
-1. Visit [USPTO's Getting Started page](https://data.uspto.gov/apis/getting-started) and follow the instructions to request an API key if you don't already have one.
-
-2. Add your API key to the `.env` file in the patent_mcp_server directory:
-   ```
-   USPTO_API_KEY=<your_key_here>
-   ```
-You don't need quotes or the < > brackets around your key. The ppubs tools will run without this API key, but the API key is required for the api tools.
-
-### Google Cloud Setup
-
-To use the Google Patents tools, you need to set up a Google Cloud project with BigQuery access:
-
-1. **Create a Google Cloud Project** (if you don't have one):
-   - Visit [Google Cloud Console](https://console.cloud.google.com/)
-   - Create a new project or select an existing one
-   - Note your project ID
-
-2. **Enable BigQuery API**:
-   - In your Google Cloud project, navigate to "APIs & Services" > "Library"
-   - Search for "BigQuery API" and enable it
-
-3. **Create a Service Account and Download Credentials**:
-   - Navigate to "IAM & Admin" > "Service Accounts"
-   - Click "Create Service Account"
-   - Give it a name (e.g., "patent-mcp-server")
-   - Grant it the "BigQuery User" role
-   - Click "Done"
-   - Click on the created service account
-   - Go to the "Keys" tab
-   - Click "Add Key" > "Create New Key" > "JSON"
-   - Save the downloaded JSON file to a secure location
-
-4. **Configure Environment Variables**:
-   Add the following to your `.env` file:
-   ```
-   GOOGLE_CLOUD_PROJECT=your-project-id
-   GOOGLE_APPLICATION_CREDENTIALS=/path/to/your/service-account-key.json
-   ```
-
-   Replace `your-project-id` with your actual Google Cloud project ID and `/path/to/your/service-account-key.json` with the full path to your downloaded credentials file.
-
-**Note:** Google Patents data in BigQuery is publicly available, but you still need a Google Cloud project to run queries. BigQuery offers a [free tier](https://cloud.google.com/bigquery/pricing#free-tier) with 1 TB of query data processed per month at no charge.
-
-## Usage
-
-```json
-{
-   "mcpServers": {
-      "patents-mcp-server": {
-         "command": "uv",
-         "args": [
-         "--directory",
-         "/path/to/patents_mcp_server",
-         "run",
-         "patents-mcp-server"
-         ]
-      }
-   }
-}
+```sh
+uv sync --locked
+uv run --locked pytest
+uv run --locked patent-mcp-server
 ```
 
-## Available Functions
+An MCP client can launch `uv` with arguments `["--directory", "/absolute/path/to/patents-mcp", "run", "--locked", "patent-mcp-server"]`. The installed entry point and `python -m patent_mcp_server` both start the server. Only MCP traffic goes to stdout.
 
-The server provides the following functions to interact with patent data from multiple sources. Note that the Claude Desktop client does not fully support all of these tools. For example, Claude Desktop does not at present allow for download of PDFs.
+Pass settings through the environment or an untracked `.env` in the checkout. Keep credentials out of source control. Search terms go to the selected provider. Do not submit unpublished or confidential information without permission.
 
-### Public Patent Search (ppubs.uspto.gov)
-- `ppubs_search_patents` - Search for granted patents in USPTO Public Search
-- `ppubs_search_applications` - Search for published patent applications in USPTO Public Search
-- `ppubs_get_full_document` - Get full patent document details by GUID from ppubs.uspto.gov
-- `ppubs_get_patent_by_number` - Get a granted patent's full text by number from ppubs.uspto.gov
-- `ppubs_download_patent_pdf` - Download a granted patent as PDF from ppubs.uspto.gov (not currently supported by Claude Desktop)
+- Set `USPTO_API_KEY` for the [Open Data Portal](https://data.uspto.gov/apis/getting-started).
+- To opt into Google Patents, set `GOOGLE_CLOUD_PROJECT` and configure [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials). BigQuery queries can incur charges. The default `BIGQUERY_MAX_BYTES_BILLED` is 10,000,000,000 bytes per query. All seven tools exceeded the 10 GB cap in dry runs on 26 Dec 2026. Even a single result required estimated scans ranging from 63 GB to 1.16 TB. A result limit does not limit the data scanned. Pass `dry_run: true` to any Google tool to estimate bytes without executing the query. The server also checks the estimated scan before a normal query and retains the provider’s billing limit. To run larger queries you need an explicitly higher cap. Review [BigQuery cost controls](https://docs.cloud.google.com/bigquery/docs/running-queries#dry-run) first. `BIGQUERY_LOCATION` defaults to US and `BIGQUERY_DATASET` to `patents-public-data.patents`.
+- BioClaw uses `PATENTS_MCP_SERVER_PATH` for the host checkout, `USPTO_API_KEY` for ODP, and `PATENTS_GOOGLE_CLOUD_PROJECT`, `PATENTS_GOOGLE_APPLICATION_CREDENTIALS` and `PATENTS_BIGQUERY_MAX_BYTES_BILLED` for optional Google settings. A credential file must already be accessible inside the container. Neither build mode copies host credentials into the image.
 
-### Open Data Portal API (api.uspto.gov)
-Requires USPTO API Key (see API Key Setup above).
+## USPTO tools
 
-- `get_app(app_num)` - Get basic patent application data
-- `search_applications(...)` - Search for patent applications using query parameters
-- `download_applications(...)` - Download patent applications using query parameters
-- `get_app_metadata(app_num)` - Get application metadata
-- `get_app_adjustment(app_num)` - Get patent term adjustment data
-- `get_app_assignment(app_num)` - Get assignment data
-- `get_app_attorney(app_num)` - Get attorney/agent information
-- `get_app_continuity(app_num)` - Get continuity data
-- `get_app_foreign_priority(app_num)` - Get foreign priority claims
-- `get_app_transactions(app_num)` - Get transaction history
-- `get_app_documents(app_num)` - Get document details
-- `get_app_associated_documents(app_num)` - Get associated documents
-- `get_status_codes(...)` - Search for status codes
-- `search_datasets(...)` - Search bulk dataset products
-- `get_dataset_product(...)` - Get a specific product by its identifier
+Call `uspto_patents` with a `method` and its fields. Successful calls return JSON in both text and structured content. Downloads and large responses use JSON text only to avoid duplicating the payload. Errors set `isError` and include a message and status code. Searches accept a `limit` of 1–500, default 100. Check provider-specific limits before requesting a large page.
 
-### Google Patents (BigQuery)
-Requires Google Cloud setup (see Google Cloud Setup above). Provides access to 90M+ patent publications from 17+ countries.
+| Method | Arguments |
+| --- | --- |
+| `ppubs_search_patents`, `ppubs_search_applications` | `query` in [Patent Public Search](https://www.uspto.gov/patents/search/patent-public-search) syntax. Optional `start`, `limit`, `sort`, `default_operator`, `expand_plurals`, `british_equivalents` |
+| `ppubs_get_full_document` | `guid` and `source_type` from a result’s `guid` and `type` |
+| `ppubs_get_patent_by_number`, `ppubs_download_patent_pdf` | `patent_number` for a US grant. The PDF response includes base64 `content` |
+| `get_app`, `get_app_metadata`, `get_app_adjustment`, `get_app_assignment`, `get_app_attorney` | `app_num`, an eight-digit US application number or a PCT identifier such as `PCTUS2004027676` where supported |
+| `get_app_continuity`, `get_app_foreign_priority`, `get_app_transactions`, `get_app_documents`, `get_app_associated_documents` | `app_num` |
+| `search_applications`, `download_applications` | `q`, `offset`, `limit` and optional `fields`, `sort`, `filters`, `range_filters`. Search supports `facets`. Download supports `format` (json or csv) |
+| `search_applications_post`, `download_applications_post` | As above, with arrays `fields_list`, `sort_list`, `filters_list`, `range_filters_list` and, for search, `facets_list` |
+| `get_status_codes`, `get_status_codes_post` | `q`, `offset` and `limit` |
+| `search_datasets` | `q`, `product_title`, `product_description`, `product_short_name`, `labels`, `categories`, `datasets`, `file_types`, `facets` and pagination |
+| `get_dataset_product` | `product_id` and optional `file_data_from_date` and `file_data_to_date` in YYYY-MM-DD format |
 
-**Supported Countries:** US, EP (European Patent Office), WO (WIPO/PCT), JP (Japan), CN (China), KR (South Korea), GB (United Kingdom), DE (Germany), FR (France), CA (Canada), AU (Australia), and more.
+Public Search groups documents by family. Compare `totalResults` and `numberOfFamilies`. In a live test, `numFound` counted families while `patents` contained individual grants. Check continuations separately for a comprehensive search.
 
-- `google_search_patents(query, country, limit, offset, start_date, end_date)` - Full-text search across patent titles and abstracts
-- `google_get_patent(publication_number)` - Get complete patent details by publication number
-- `google_get_patent_claims(publication_number)` - Get patent claims text
-- `google_get_patent_description(publication_number)` - Get patent description text
-- `google_search_by_inventor(inventor_name, country, limit, offset)` - Search patents by inventor name
-- `google_search_by_assignee(assignee_name, country, limit, offset)` - Search patents by company/assignee
-- `google_search_by_cpc(cpc_code, country, limit, offset)` - Search patents by CPC classification code
+For example, `{"method":"ppubs_get_patent_by_number","patent_number":"6103599"}` returns the full grant. Public Search and PDF access depend on the availability of USPTO web services. Downloads are limited to 32 MiB before base64 encoding. The default request timeout is 30 seconds and the PDF deadline is 45 seconds.
 
-Refer to the function docstrings in the code for detailed parameter information.
+## Google Patents
+
+Use `google_search_patents` with `query`, `google_search_by_inventor` with `inventor_name`, `google_search_by_assignee` with `assignee_name` or `google_search_by_cpc` with `cpc_code`. These tools accept optional `country` (default US), `offset`, `limit`, `start_date` and `end_date`. Dates are inclusive publication dates as YYYYMMDD integers.
+
+Use `google_get_patent` for bibliographic details and abstracts, `google_get_patent_claims` or `google_get_patent_description` with a `publication_number` such as `US-6103599-A`. A localised claims record can contain many claims. The result reports `language_count` and leaves `claims_count` null. Descriptions retain the language versions separately.
+
+## Development
+
+Run `uv run ruff check`, `uv run ruff format --check`, `uv run ty check` and `uv build`. Tests use offline fixtures. After a dependency upgrade, refresh BioClaw’s `container/patents-requirements.txt` using `uv export --locked --no-dev --no-emit-project --no-header --no-annotate` and rebuild both images.

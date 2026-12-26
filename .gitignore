@@ -17,5 +17,6 @@ wheels/
 
 # Configuration files
 .env
-.env
 toolrowai-credentials.json
+.pytest_cache/
+.ruff_cache/

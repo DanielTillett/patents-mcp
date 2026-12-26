@@ -1,95 +1,63 @@
-"""
-Constants used throughout the USPTO Patent MCP Server.
+"""MCP inputs for the unified USPTO tool."""
 
-This module defines all constants, magic strings, and enumerations used
-across the application to avoid duplication and improve maintainability.
-"""
+from .uspto.api_uspto_gov import DETAILS
+from .uspto.ppubs_uspto_gov import SEARCHES
 
-class Sources:
-    """Patent data source types."""
-    GRANTED_PATENTS = "USPAT"
-    PUBLISHED_APPLICATIONS = "US-PGPUB"
-    OCR = "USOCR"
-    ALL = [GRANTED_PATENTS, PUBLISHED_APPLICATIONS, OCR]
+PUBLIC_SEARCH = "query start limit sort default_operator expand_plurals british_equivalents"
+APP_SEARCH = "q offset limit sort filters range_filters fields"
+APP_POST = "q offset limit sort_list filters_list range_filters_list fields_list"
+METHODS = {
+    **dict.fromkeys(SEARCHES, PUBLIC_SEARCH),
+    "ppubs_get_full_document": "guid source_type",
+    "ppubs_get_patent_by_number": "patent_number",
+    "ppubs_download_patent_pdf": "patent_number",
+    **dict.fromkeys(DETAILS, "app_num"),
+    "search_applications": APP_SEARCH + " facets",
+    "search_applications_post": APP_POST + " facets_list",
+    "download_applications": APP_SEARCH + " format",
+    "download_applications_post": APP_POST + " format",
+    "get_status_codes": "q offset limit",
+    "get_status_codes_post": "q offset limit",
+    "search_datasets": "q offset limit product_title product_description product_short_name facets include_files latest labels categories datasets file_types",
+    "get_dataset_product": "product_id file_data_from_date file_data_to_date offset limit include_files latest",
+}
+REQUIRED = {
+    **dict.fromkeys(SEARCHES, "query"),
+    "ppubs_get_full_document": "guid source_type",
+    "ppubs_get_patent_by_number": "patent_number",
+    "ppubs_download_patent_pdf": "patent_number",
+    **dict.fromkeys(DETAILS, "app_num"),
+    "get_dataset_product": "product_id",
+}
 
-
-class Fields:
-    """Common field names in API responses."""
-    GUID = "guid"
-    TYPE = "type"
-    IMAGE_LOCATION = "imageLocation"
-    PAGE_COUNT = "pageCount"
-    DOCUMENT_STRUCTURE = "document_structure"
-    PATENTS = "patents"
-    DOCS = "docs"
-    ERROR = "error"
-    MESSAGE = "message"
-    STATUS_CODE = "status_code"
-    ERROR_CODE = "errorCode"
-    ERROR_MESSAGE = "errorMessage"
-    NUM_FOUND = "numFound"
-    RESULTS = "results"
-    TOTAL = "total"
-
-
-class SortOrders:
-    """Common sort order strings."""
-    DATE_DESC = "date_publ desc"
-    DATE_ASC = "date_publ asc"
-
-
-class Operators:
-    """Query operators."""
-    AND = "AND"
-    OR = "OR"
-
-
-class PrintStatus:
-    """PDF print job status values."""
-    COMPLETED = "COMPLETED"
-    PENDING = "PENDING"
-    FAILED = "FAILED"
-
-
-class HTTPMethods:
-    """HTTP methods."""
-    GET = "GET"
-    POST = "POST"
-
-
-class Defaults:
-    """Default values for various operations."""
-    SEARCH_START = 0
-    SEARCH_LIMIT = 100
-    SEARCH_LIMIT_MAX = 500
-    API_LIMIT = 25
-    DATASET_LIMIT = 10
-    REQUEST_TIMEOUT = 30.0
-    RETRY_DELAY = 1.0
-    MAX_RETRIES = 3
-    SESSION_EXPIRY_MINUTES = 30
-    RATE_LIMIT_RETRY_DELAY = 5
-
-
-class GooglePatentsTables:
-    """Google Patents Public Datasets BigQuery table names."""
-    PUBLICATIONS = "publications"
-    # Note: claims and descriptions are nested fields within publications table
-    # There are no separate publications_claims or publications_description tables
-
-
-class GooglePatentsCountries:
-    """Country codes for Google Patents searches."""
-    US = "US"  # United States
-    EP = "EP"  # European Patent Office
-    WO = "WO"  # World Intellectual Property Organization (PCT)
-    JP = "JP"  # Japan
-    CN = "CN"  # China
-    KR = "KR"  # South Korea
-    GB = "GB"  # Great Britain
-    DE = "DE"  # Germany
-    FR = "FR"  # France
-    CA = "CA"  # Canada
-    AU = "AU"  # Australia
-
-    ALL = [US, EP, WO, JP, CN, KR, GB, DE, FR, CA, AU]
+TEXT = {"type": "string", "pattern": r"\S", "maxLength": 8192}
+POSITION = {"type": "integer", "minimum": 0}
+LIMIT = {"type": "integer", "minimum": 1, "maximum": 500}
+DATE = {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}
+FLAGS = {"type": "boolean"}
+PROPERTIES = {
+    **dict.fromkeys(sorted({field for keys in METHODS.values() for field in keys.split()}), TEXT),
+    "method": {"type": "string", "enum": list(METHODS)},
+    "query": {
+        **TEXT,
+        "description": "Patent Public Search expression. Use q for Open Data Portal searches.",
+    },
+    "patent_number": {"anyOf": [TEXT, {"type": "integer", "minimum": 1}]},
+    "source_type": {"enum": ["USPAT", "US-PGPUB", "USOCR"]},
+    "default_operator": {"enum": ["AND", "OR"]},
+    "format": {"enum": ["csv", "json", "CSV", "JSON"]},
+    "start": POSITION,
+    "offset": POSITION,
+    "limit": LIMIT,
+    "expand_plurals": FLAGS,
+    "british_equivalents": FLAGS,
+    "include_files": FLAGS,
+    "latest": FLAGS,
+    "file_data_from_date": DATE,
+    "file_data_to_date": DATE,
+    **{
+        key: {"type": "array", "items": {"type": "object"}}
+        for key in ("sort_list", "filters_list", "range_filters_list")
+    },
+    **{key: {"type": "array", "items": TEXT} for key in ("fields_list", "facets_list")},
+}

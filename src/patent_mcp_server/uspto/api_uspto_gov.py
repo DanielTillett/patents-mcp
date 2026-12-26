@@ -1,125 +1,120 @@
-"""
-USPTO Open Data Protocol (ODP) API Module (api.uspto.gov)
+"""USPTO Open Data Portal requests."""
 
-This module provides tools for accessing the USPTO Open Data Protocol API at api.uspto.gov,
-which provides metadata, continuity information, transactions, and assignment data
-for patents and applications.
-"""
+import base64
+import re
+from datetime import date
 
-from dotenv import load_dotenv
-load_dotenv()
-import os
-from typing import Any, Optional, Dict, List, Union
-import httpx
-import logging
-import urllib.parse
-from patent_mcp_server.util.logging import LoggingTransport
+from ..config import config
+from ..util.errors import PatentError
+from ..util.http import client, payload, request
 
-# Set up logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[logging.StreamHandler()]
-)
-logger = logging.getLogger('api_uspto_gov')
+APPLICATIONS = "/api/v1/patent/applications"
+DATASETS = "/api/v1/datasets/products"
+DETAILS = {
+    "get_app": "",
+    "get_app_metadata": "/meta-data",
+    "get_app_adjustment": "/adjustment",
+    "get_app_assignment": "/assignment",
+    "get_app_attorney": "/attorney",
+    "get_app_continuity": "/continuity",
+    "get_app_foreign_priority": "/foreign-priority",
+    "get_app_transactions": "/transactions",
+    "get_app_documents": "/documents",
+    "get_app_associated_documents": "/associated-documents",
+}
 
-# Constants
-USPTO_API_BASE = "https://api.uspto.gov"
-USER_AGENT = "patent-mcp-server/1.0"
-USPTO_API_KEY = os.getenv("USPTO_API_KEY")
 
-class ApiUsptoClient:
-    """Client for the USPTO Open Data Protocol (ODP) API at api.uspto.gov.
-    
-    This client provides access to patent and patent application metadata.
-    """
+def build_request(method: str, args: dict):
+    args = args.copy()
+    if method in DETAILS:
+        app = args["app_num"].strip().upper()
+        if re.fullmatch(r"[0-9]{2}/?[0-9]{3},?[0-9]{3}", app):
+            app = app.replace("/", "").replace(",", "")
+        elif re.fullmatch(r"PCT/?[A-Z]{2}[0-9]{4}/?[0-9]{6}", app):
+            app = app.replace("/", "")
+        else:
+            raise PatentError("Use an eight-digit US application number or PCT identifier.")
+        return f"{APPLICATIONS}/{app}{DETAILS[method]}", {}
+    if method.startswith("get_status_codes"):
+        path = "/api/v1/patent/status-codes"
+    elif method == "search_datasets":
+        path = DATASETS + "/search"
+    elif method == "get_dataset_product":
+        product = args.pop("product_id")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", product):
+            raise PatentError("Invalid product ID.")
+        path = DATASETS + "/" + product
+        start = args.get("file_data_from_date")
+        end = args.get("file_data_to_date")
+        for value in (start, end):
+            if value:
+                try:
+                    date.fromisoformat(value)
+                except ValueError as exc:
+                    raise PatentError("Invalid dataset date.") from exc
+        if start and end and start > end:
+            raise PatentError("Dataset start date must not follow end date.")
+    else:
+        path = APPLICATIONS + "/search"
+        if method.startswith("download_"):
+            path += "/download"
+            args.setdefault("format", "json")
+    if path.startswith(DATASETS):
+        args.setdefault("include_files", True)
+        args.setdefault("latest", False)
+    pagination = {"offset": args.pop("offset", 0), "limit": args.pop("limit", 100)}
 
-    def __init__(self):
-        # Check if API key is available
-        api_key = os.getenv("USPTO_API_KEY")
-        
-        self.headers = {
-            "User-Agent": USER_AGENT,
-            "X-API-KEY": api_key if api_key else ""  # Ensure we don't pass None
-        }
-        
-        # Create a custom transport that logs all requests and responses
-        transport = httpx.AsyncHTTPTransport()
-        logging_transport = LoggingTransport(transport)
-        
-        self.client = httpx.AsyncClient(
-            headers=self.headers,
-            http2=True,
-            follow_redirects=True,
-            transport=logging_transport,
-        )
-    
-    def build_query_string(self, params: Dict[str, Any]) -> str:
-        """Build a query string from a dictionary of parameters."""
-        query_parts = []
-        for key, value in params.items():
-            if value is None:
-                continue
-                
-            if isinstance(value, bool):
-                value = str(value).lower()
-            elif isinstance(value, (list, tuple)):
-                value = ",".join(str(v) for v in value)
-                
-            query_parts.append(f"{key}={urllib.parse.quote(str(value))}")
-            
-        return "&".join(query_parts)
-    
-    async def make_request(self, url: str, method: str = "GET", data: Dict[str, Any] = None) -> Optional[Dict[str, Any]]:
-        """Make a request to the USPTO API with proper error handling."""
-        # Check if API key is available
-        api_key = os.getenv("USPTO_API_KEY")
-        
-        headers = {
-            "User-Agent": USER_AGENT,
-            "X-API-KEY": api_key if api_key else ""  # Ensure we don't pass None
-        }
-        
-        logger.info(f"Making {method} request to {url}")
-        
+    def field(key):
+        first, *rest = key.removesuffix("_list").split("_")
+        return first + "".join(word.capitalize() for word in rest)
+
+    params = {field(key): value for key, value in args.items()}
+    if method.endswith("_post"):
+        return path, {"json": {**params, "pagination": pagination}}
+    return path, {"params": {**params, **pagination}}
+
+
+async def execute(method: str, args: dict) -> dict:
+    path, options = build_request(method, args)
+    if not config.USPTO_API_KEY:
+        raise PatentError("Set USPTO_API_KEY for Open Data Portal methods.", 401)
+    async with client(config.API_BASE_URL) as http:
         try:
-            if method.upper() == "GET":
-                response = await self.client.get(url, headers=headers, timeout=30.0)
-            elif method.upper() == "POST":
-                headers["Content-Type"] = "application/json"
-                response = await self.client.post(url, headers=headers, json=data, timeout=30.0)
-            else:
-                logger.error(f"Unsupported HTTP method: {method}")
-                return None
-                
-            response.raise_for_status()
-            logger.info(f"Request successful: {response.status_code}")
-            return response.json()
-        except httpx.HTTPStatusError as e:
-            status_code = e.response.status_code
-            logger.error(f"HTTP error: {status_code} - {e.response.text}")
-            
-            try:
-                error_json = e.response.json()
-                return {
-                    "error": True,
-                    "status_code": status_code,
-                    "message": error_json.get("error", e.response.text),
-                    "details": error_json.get("errorDetails", None)
-                }
-            except:
-                return {
-                    "error": True,
-                    "status_code": status_code,
-                    "message": e.response.text
-                }
-        except Exception as e:
-            logger.error(f"Unexpected error: {str(e)}")
+            response = await request(
+                http,
+                "POST" if "json" in options else "GET",
+                path,
+                headers={"X-API-KEY": config.USPTO_API_KEY},
+                **options,
+            )
+        except PatentError as exc:
+            if exc.status == 404 and method.startswith(
+                ("search_", "get_status_codes", "download_")
+            ):
+                raise PatentError(
+                    "USPTO returned HTTP 404. This search may have no matching records.", 404
+                ) from exc
+            raise
+    if method.startswith("download_"):
+        media = response.headers.get("content-type", "").split(";")[0].lower().strip()
+        if response.content.startswith(b"PK\x03\x04"):
             return {
-                "error": True,
-                "message": f"Error: {str(e)}"
+                "success": True,
+                "content_type": "application/zip",
+                "content": base64.b64encode(response.content).decode(),
             }
-
-    async def close(self):
-        """Close the client connections."""
-        await self.client.aclose()
+        if (
+            media in ("text/csv", "application/csv", "application/octet-stream", "text/plain")
+            and args.get("format", "json").lower() == "csv"
+        ):
+            text = response.text.lstrip("\ufeff")
+            if not text.strip() or text.lstrip().startswith(("<", "{", "[")):
+                raise PatentError("Expected a CSV export from USPTO.", 502)
+            return {"success": True, "content_type": "text/csv", "content": text}
+        try:
+            rows = response.json()
+        except ValueError as exc:
+            raise PatentError("Unsupported USPTO export response.", 502) from exc
+        if isinstance(rows, list):
+            return {"success": True, "results": rows}
+    return payload(response)

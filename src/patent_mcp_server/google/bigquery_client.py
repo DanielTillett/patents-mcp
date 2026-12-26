@@ -1,669 +1,190 @@
-"""
-Client for accessing Google Patents Public Datasets via BigQuery.
-
-This module provides async access to Google's comprehensive patent database
-containing 90M+ patent publications from 17+ countries.
-"""
+"""Parameterised searches of the Google Patents publications table."""
 
 import asyncio
-import logging
-import os
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional
+import re
+from datetime import datetime
 
-from google.auth import default
+from google.api_core.exceptions import GoogleAPIError
+from google.auth.exceptions import GoogleAuthError
 from google.cloud import bigquery
 
-from patent_mcp_server.config import config
-from patent_mcp_server.constants import GooglePatentsTables
-from patent_mcp_server.util.errors import ApiError
+from ..config import config
+from ..util.errors import PatentError
 
-logger = logging.getLogger(__name__)
+SEARCHES = {
+    "google_search_patents": (
+        "query",
+        """(
+      EXISTS (SELECT 1 FROM UNNEST(title_localized) AS t WHERE STRPOS(LOWER(t.text), @term)>0)
+      OR EXISTS (SELECT 1 FROM UNNEST(abstract_localized) AS a WHERE STRPOS(LOWER(a.text), @term)>0))""",
+    ),
+    "google_search_by_inventor": (
+        "inventor_name",
+        "EXISTS (SELECT 1 FROM UNNEST(inventor_harmonized) AS i WHERE STRPOS(LOWER(i.name), @term)>0)",
+    ),
+    "google_search_by_assignee": (
+        "assignee_name",
+        "EXISTS (SELECT 1 FROM UNNEST(assignee_harmonized) AS a WHERE STRPOS(LOWER(a.name), @term)>0)",
+    ),
+    "google_search_by_cpc": (
+        "cpc_code",
+        "EXISTS (SELECT 1 FROM UNNEST(cpc) AS c WHERE STARTS_WITH(c.code, @term))",
+    ),
+}
+FIELDS = """publication_number, title_localized, publication_date, filing_date, grant_date,
+ inventor_harmonized, assignee_harmonized, cpc, ipc, family_id, country_code, application_number"""
+DETAILS = {
+    "google_get_patent": FIELDS + ", abstract_localized, priority_date, citation, kind_code",
+    "google_get_patent_claims": "claims_localized",
+    "google_get_patent_description": "description_localized",
+}
+
+
+def build_query(tool: str, args: dict):
+    if not re.fullmatch(r"[\w-]+\.\w+", config.BIGQUERY_DATASET):
+        raise PatentError("Invalid BIGQUERY_DATASET.")
+    table = f"`{config.BIGQUERY_DATASET}.publications`"
+    param = bigquery.ScalarQueryParameter
+    if tool in DETAILS:
+        number = args["publication_number"].strip().upper()
+        if not re.fullmatch(r"[A-Z]{2}-[A-Z0-9]+-[A-Z]\d?", number):
+            raise PatentError(
+                "Use a publication number with country and kind code, such as US-6103599-A."
+            )
+        return (
+            f"SELECT {DETAILS[tool]} FROM {table} WHERE publication_number=@number LIMIT 1",
+            [param("number", "STRING", number)],
+        )
+    key, condition = SEARCHES[tool]
+    term = args[key].strip()
+    term = "".join(term.upper().split()) if key == "cpc_code" else term.lower()
+    country = args.get("country", "US").upper()
+    limit = args.get("limit", 100)
+    if limit > config.BIGQUERY_MAX_RESULTS:
+        raise PatentError("Limit exceeds BIGQUERY_MAX_RESULTS.")
+    parameters = [
+        param("term", "STRING", term),
+        param("country", "STRING", country),
+        param("limit", "INT64", limit),
+        param("offset", "INT64", args.get("offset", 0)),
+    ]
+    conditions = ["country_code=@country", condition]
+    for key, op in (("start_date", ">="), ("end_date", "<=")):
+        if key not in args:
+            continue
+        try:
+            datetime.strptime(str(args[key]), "%Y%m%d")
+        except ValueError as exc:
+            raise PatentError("Use a valid publication date in YYYYMMDD format.") from exc
+        parameters.append(param(key, "INT64", args[key]))
+        conditions.append(f"publication_date {op} @{key}")
+    if args.get("start_date", 0) > args.get("end_date", 99991231):
+        raise PatentError("start_date must not follow end_date.")
+    columns = FIELDS + (", abstract_localized" if tool == "google_search_patents" else "")
+    sql = f"""SELECT {columns} FROM {table} WHERE {" AND ".join(conditions)}
+        ORDER BY publication_date DESC, publication_number ASC LIMIT @limit OFFSET @offset"""
+    return sql, parameters
+
+
+def format_results(tool, args, rows):
+    if tool in SEARCHES:
+        key = SEARCHES[tool][0]
+        result = {
+            "success": True,
+            "count": len(rows),
+            "start_date": args.get("start_date"),
+            "end_date": args.get("end_date"),
+            "results": rows,
+        }
+        if key != "query":
+            result[key.removesuffix("_name")] = args[key]
+        return result
+    if not rows:
+        raise PatentError("Patent publication not found.", 404)
+    if tool == "google_get_patent":
+        return {"success": True, "patent": rows[0]}
+    # Each localised record contains an entire text in one language.
+    texts = [item for item in rows[0].get(DETAILS[tool]) or [] if item.get("text")]
+    if not texts:
+        raise PatentError("No text is available for this publication.", 404)
+    result = {"success": True, "publication_number": args["publication_number"].strip().upper()}
+    if tool == "google_get_patent_claims":
+        return {
+            **result,
+            "claims": [
+                {"language": item.get("language"), "claim_text": item["text"]} for item in texts
+            ],
+            "claims_count": None,
+            "language_count": len(texts),
+        }
+    primary = next((item for item in texts if item.get("language") == "en"), texts[0])
+    return {
+        **result,
+        "description": primary["text"],
+        "description_length": len(primary["text"]),
+        "language": primary.get("language"),
+        "description_localized": texts,
+    }
 
 
 class GoogleBigQueryClient:
-    """Client for accessing Google Patents Public Datasets via BigQuery."""
-
-    def __init__(self):
-        """Initialize BigQuery client with authentication."""
-        self.project_id = config.GOOGLE_CLOUD_PROJECT
-        self.dataset_id = config.BIGQUERY_DATASET
-        self.location = config.BIGQUERY_LOCATION
-        self.query_timeout = config.BIGQUERY_QUERY_TIMEOUT
-        self.max_results = config.BIGQUERY_MAX_RESULTS
-
-        # BigQuery client (sync API, we'll wrap in executor)
-        try:
-            # Set timeout for GCE metadata server queries to prevent hanging
-            # when Google Cloud credentials are not available
-            if "GCE_METADATA_TIMEOUT" not in os.environ:
-                os.environ["GCE_METADATA_TIMEOUT"] = "5"
-
-            credentials, project = default()
-            self.client = bigquery.Client(
-                credentials=credentials,
-                project=self.project_id or project,
+    def _execute(self, sql, params, *, dry_run=False):
+        if not config.GOOGLE_CLOUD_PROJECT:
+            raise PatentError(
+                "Configure GOOGLE_CLOUD_PROJECT and Google application credentials to use BigQuery.",
+                400,
             )
-            logger.info(
-                f"Initialized Google BigQuery client for project: {self.project_id or project}"
-            )
-        except Exception as e:
-            logger.warning(
-                f"Google BigQuery client not available: {str(e)}. "
-                "Google Patents features will be disabled. "
-                "To enable, configure GOOGLE_CLOUD_PROJECT and GOOGLE_APPLICATION_CREDENTIALS "
-                "environment variables. See README for setup instructions."
-            )
-            self.client = None
-
-        # Thread pool for async execution
-        self.executor = ThreadPoolExecutor(max_workers=4)
-
-    async def query_async(
-        self, query: str, parameters: Optional[List] = None
-    ) -> List[Dict[str, Any]]:
-        """
-        Execute BigQuery query asynchronously.
-
-        Args:
-            query: SQL query string
-            parameters: Optional list of query parameters
-
-        Returns:
-            List of dictionaries representing query results
-        """
-        if not self.client:
-            raise ValueError(
-                "BigQuery client not initialized. Check Google Cloud credentials."
-            )
-
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            self.executor, self._execute_query, query, parameters
+        timeout = config.BIGQUERY_QUERY_TIMEOUT
+        if config.BIGQUERY_MAX_BYTES_BILLED <= 0 or timeout <= 0:
+            raise PatentError("BigQuery byte and time limits must be positive.")
+        settings = bigquery.QueryJobConfig(
+            query_parameters=params,
+            maximum_bytes_billed=config.BIGQUERY_MAX_BYTES_BILLED,
+            job_timeout_ms=timeout * 1000,
         )
-        return result
-
-    def _execute_query(
-        self, query: str, parameters: Optional[List] = None
-    ) -> List[Dict[str, Any]]:
-        """
-        Execute BigQuery query (sync).
-
-        Args:
-            query: SQL query string
-            parameters: Optional list of query parameters
-
-        Returns:
-            List of dictionaries representing query results
-        """
-        job_config = bigquery.QueryJobConfig(query_parameters=parameters or [])
-
         try:
-            query_job = self.client.query(
-                query, job_config=job_config, location=self.location
-            )
+            with bigquery.Client(
+                project=config.GOOGLE_CLOUD_PROJECT, location=config.BIGQUERY_LOCATION
+            ) as client:
+                estimate = client.query(
+                    sql,
+                    job_config=bigquery.QueryJobConfig(
+                        query_parameters=params, dry_run=True, use_query_cache=False
+                    ),
+                    timeout=timeout,
+                ).total_bytes_processed
+                if estimate is None:
+                    raise PatentError("BigQuery could not estimate this scan.", 502)
+                if dry_run:
+                    return {
+                        "success": True,
+                        "dry_run": True,
+                        "estimated_bytes": estimate,
+                        "maximum_bytes_billed": config.BIGQUERY_MAX_BYTES_BILLED,
+                    }
+                if estimate > config.BIGQUERY_MAX_BYTES_BILLED:
+                    raise PatentError(
+                        f"Estimated scan of {estimate} bytes exceeds the {config.BIGQUERY_MAX_BYTES_BILLED} byte cap. No query was run.",
+                        413,
+                    )
+                job = client.query(sql, job_config=settings, timeout=timeout)
+                try:
+                    return [dict(row) for row in job.result(timeout=timeout)]
+                except TimeoutError:
+                    job.cancel()
+                    raise
+        except TimeoutError as exc:
+            raise PatentError("BigQuery timed out.", 504) from exc
+        except (GoogleAPIError, GoogleAuthError, ValueError, OSError) as exc:
+            raise PatentError(
+                "BigQuery failed. Check credentials, location and billing limits.", 502
+            ) from exc
 
-            results = query_job.result(timeout=self.query_timeout)
-
-            # Convert to list of dicts
-            rows = [dict(row) for row in results]
-
-            logger.info(
-                f"Query executed successfully, returned {len(rows)} rows, "
-                f"processed {query_job.total_bytes_processed} bytes"
-            )
-
+    async def execute(self, tool: str, args: dict) -> dict:
+        sql, params = build_query(tool, args)
+        rows = await asyncio.to_thread(
+            self._execute, sql, params, dry_run=args.get("dry_run", False)
+        )
+        if isinstance(rows, dict):
             return rows
-
-        except Exception as e:
-            logger.error(f"BigQuery query failed: {str(e)}")
-            raise
-
-    async def search_patents(
-        self,
-        query: str,
-        country: str = "US",
-        limit: int = 100,
-        offset: int = 0,
-        start_date: Optional[int] = None,
-        end_date: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """
-        Search patents using full-text search.
-
-        Args:
-            query: Search query string (searches titles and abstracts)
-            country: Country code (US, EP, WO, JP, CN, etc.)
-            limit: Maximum number of results to return
-            offset: Number of results to skip (for pagination)
-            start_date: Optional start date for publication_date filter (YYYYMMDD format, e.g., 20220101)
-            end_date: Optional end date for publication_date filter (YYYYMMDD format, e.g., 20251231)
-
-        Returns:
-            Dictionary containing search results with patent metadata
-        """
-        try:
-            # Build date filter conditions
-            date_conditions = []
-            if start_date is not None:
-                date_conditions.append("publication_date >= @start_date")
-            if end_date is not None:
-                date_conditions.append("publication_date <= @end_date")
-
-            date_filter = ""
-            if date_conditions:
-                date_filter = "AND " + " AND ".join(date_conditions)
-
-            # Build SQL query
-            sql = f"""
-            SELECT
-                publication_number,
-                title_localized,
-                abstract_localized,
-                publication_date,
-                filing_date,
-                grant_date,
-                inventor_harmonized,
-                assignee_harmonized,
-                cpc,
-                ipc,
-                family_id,
-                country_code,
-                application_number
-            FROM `{self.dataset_id}.{GooglePatentsTables.PUBLICATIONS}`
-            WHERE
-                country_code = @country
-                AND (
-                    LOWER(title_localized[SAFE_OFFSET(0)].text) LIKE @query
-                    OR LOWER(abstract_localized[SAFE_OFFSET(0)].text) LIKE @query
-                )
-                {date_filter}
-            ORDER BY publication_date DESC
-            LIMIT @limit
-            OFFSET @offset
-            """
-
-            parameters = [
-                bigquery.ScalarQueryParameter("country", "STRING", country),
-                bigquery.ScalarQueryParameter("query", "STRING", f"%{query.lower()}%"),
-                bigquery.ScalarQueryParameter("limit", "INT64", limit),
-                bigquery.ScalarQueryParameter("offset", "INT64", offset),
-            ]
-
-            # Add date parameters if provided
-            if start_date is not None:
-                parameters.append(
-                    bigquery.ScalarQueryParameter("start_date", "INT64", start_date)
-                )
-            if end_date is not None:
-                parameters.append(
-                    bigquery.ScalarQueryParameter("end_date", "INT64", end_date)
-                )
-
-            results = await self.query_async(sql, parameters)
-
-            return {
-                "success": True,
-                "count": len(results),
-                "start_date": start_date,
-                "end_date": end_date,
-                "results": results,
-            }
-
-        except Exception as e:
-            logger.error(f"Error searching Google Patents: {str(e)}")
-            return ApiError.create(
-                message=f"Failed to search Google Patents: {str(e)}", status_code=500
-            )
-
-    async def get_patent_by_number(
-        self, publication_number: str
-    ) -> Dict[str, Any]:
-        """
-        Get patent details by publication number.
-
-        Args:
-            publication_number: Patent publication number (e.g., US-9876543-B2)
-
-        Returns:
-            Dictionary containing complete patent details
-        """
-        try:
-            sql = f"""
-            SELECT *
-            FROM `{self.dataset_id}.{GooglePatentsTables.PUBLICATIONS}`
-            WHERE publication_number = @publication_number
-            LIMIT 1
-            """
-
-            parameters = [
-                bigquery.ScalarQueryParameter(
-                    "publication_number", "STRING", publication_number
-                )
-            ]
-
-            results = await self.query_async(sql, parameters)
-
-            if not results:
-                return ApiError.not_found("Patent", publication_number)
-
-            return {"success": True, "patent": results[0]}
-
-        except Exception as e:
-            logger.error(
-                f"Error fetching patent {publication_number}: {str(e)}"
-            )
-            return ApiError.create(
-                message=f"Failed to fetch patent: {str(e)}", status_code=500
-            )
-
-    async def get_patent_claims(
-        self, publication_number: str
-    ) -> Dict[str, Any]:
-        """
-        Get patent claims by publication number.
-
-        Args:
-            publication_number: Patent publication number (e.g., US-9876543-B2)
-
-        Returns:
-            Dictionary containing claim number and text for each claim
-        """
-        try:
-            # Claims are nested within the publications table
-            sql = f"""
-            SELECT
-                publication_number,
-                claims_localized
-            FROM `{self.dataset_id}.{GooglePatentsTables.PUBLICATIONS}`
-            WHERE publication_number = @publication_number
-            LIMIT 1
-            """
-
-            parameters = [
-                bigquery.ScalarQueryParameter(
-                    "publication_number", "STRING", publication_number
-                )
-            ]
-
-            results = await self.query_async(sql, parameters)
-
-            if not results:
-                return ApiError.not_found("Patent claims", publication_number)
-
-            # Extract claims from nested structure
-            patent = results[0]
-            claims_data = patent.get('claims_localized', [])
-
-            # Format claims for easier consumption
-            claims = []
-            for i, claim in enumerate(claims_data, 1):
-                claims.append({
-                    "claim_num": i,
-                    "claim_text": claim.get('text', ''),
-                    "language": claim.get('language', 'en')
-                })
-
-            return {
-                "success": True,
-                "publication_number": publication_number,
-                "claims_count": len(claims),
-                "claims": claims,
-            }
-
-        except Exception as e:
-            logger.error(
-                f"Error fetching claims for {publication_number}: {str(e)}"
-            )
-            return ApiError.create(
-                message=f"Failed to fetch claims: {str(e)}", status_code=500
-            )
-
-    async def get_patent_description(
-        self, publication_number: str
-    ) -> Dict[str, Any]:
-        """
-        Get patent description by publication number.
-
-        Args:
-            publication_number: Patent publication number (e.g., US-9876543-B2)
-
-        Returns:
-            Dictionary containing patent description text
-        """
-        try:
-            # Description is nested within the publications table
-            sql = f"""
-            SELECT
-                publication_number,
-                description_localized
-            FROM `{self.dataset_id}.{GooglePatentsTables.PUBLICATIONS}`
-            WHERE publication_number = @publication_number
-            LIMIT 1
-            """
-
-            parameters = [
-                bigquery.ScalarQueryParameter(
-                    "publication_number", "STRING", publication_number
-                )
-            ]
-
-            results = await self.query_async(sql, parameters)
-
-            if not results:
-                return ApiError.not_found(
-                    "Patent description", publication_number
-                )
-
-            # Extract description from nested structure
-            patent = results[0]
-            descriptions = patent.get('description_localized', [])
-
-            # Combine all description texts (usually just one)
-            description_text = ""
-            for desc in descriptions:
-                description_text += desc.get('text', '')
-
-            return {
-                "success": True,
-                "publication_number": publication_number,
-                "description": description_text,
-                "description_length": len(description_text)
-            }
-
-        except Exception as e:
-            logger.error(
-                f"Error fetching description for {publication_number}: {str(e)}"
-            )
-            return ApiError.create(
-                message=f"Failed to fetch description: {str(e)}",
-                status_code=500,
-            )
-
-    async def search_by_inventor(
-        self,
-        inventor_name: str,
-        country: str = "US",
-        limit: int = 100,
-        offset: int = 0,
-        start_date: Optional[int] = None,
-        end_date: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """
-        Search patents by inventor name.
-
-        Args:
-            inventor_name: Inventor name to search for
-            country: Country code (US, EP, WO, JP, CN, etc.)
-            limit: Maximum number of results to return
-            offset: Number of results to skip (for pagination)
-            start_date: Optional start date for publication_date filter (YYYYMMDD format, e.g., 20220101)
-            end_date: Optional end date for publication_date filter (YYYYMMDD format, e.g., 20251231)
-
-        Returns:
-            Dictionary containing search results
-        """
-        try:
-            # Build date filter conditions
-            date_conditions = []
-            if start_date is not None:
-                date_conditions.append("publication_date >= @start_date")
-            if end_date is not None:
-                date_conditions.append("publication_date <= @end_date")
-
-            date_filter = ""
-            if date_conditions:
-                date_filter = "AND " + " AND ".join(date_conditions)
-
-            sql = f"""
-            SELECT
-                publication_number,
-                title_localized,
-                publication_date,
-                inventor_harmonized,
-                assignee_harmonized,
-                country_code
-            FROM `{self.dataset_id}.{GooglePatentsTables.PUBLICATIONS}`
-            WHERE
-                country_code = @country
-                AND EXISTS (
-                    SELECT 1 FROM UNNEST(inventor_harmonized) AS inv
-                    WHERE LOWER(inv.name) LIKE @inventor_name
-                )
-                {date_filter}
-            ORDER BY publication_date DESC
-            LIMIT @limit
-            OFFSET @offset
-            """
-
-            parameters = [
-                bigquery.ScalarQueryParameter("country", "STRING", country),
-                bigquery.ScalarQueryParameter(
-                    "inventor_name", "STRING", f"%{inventor_name.lower()}%"
-                ),
-                bigquery.ScalarQueryParameter("limit", "INT64", limit),
-                bigquery.ScalarQueryParameter("offset", "INT64", offset),
-            ]
-
-            # Add date parameters if provided
-            if start_date is not None:
-                parameters.append(
-                    bigquery.ScalarQueryParameter("start_date", "INT64", start_date)
-                )
-            if end_date is not None:
-                parameters.append(
-                    bigquery.ScalarQueryParameter("end_date", "INT64", end_date)
-                )
-
-            results = await self.query_async(sql, parameters)
-
-            return {
-                "success": True,
-                "count": len(results),
-                "inventor": inventor_name,
-                "start_date": start_date,
-                "end_date": end_date,
-                "results": results,
-            }
-
-        except Exception as e:
-            logger.error(f"Error searching by inventor: {str(e)}")
-            return ApiError.create(
-                message=f"Failed to search by inventor: {str(e)}",
-                status_code=500,
-            )
-
-    async def search_by_assignee(
-        self,
-        assignee_name: str,
-        country: str = "US",
-        limit: int = 100,
-        offset: int = 0,
-        start_date: Optional[int] = None,
-        end_date: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """
-        Search patents by assignee/company name.
-
-        Args:
-            assignee_name: Assignee/company name to search for
-            country: Country code (US, EP, WO, JP, CN, etc.)
-            limit: Maximum number of results to return
-            offset: Number of results to skip (for pagination)
-            start_date: Optional start date for publication_date filter (YYYYMMDD format, e.g., 20220101)
-            end_date: Optional end date for publication_date filter (YYYYMMDD format, e.g., 20251231)
-
-        Returns:
-            Dictionary containing search results
-        """
-        try:
-            # Build date filter conditions
-            date_conditions = []
-            if start_date is not None:
-                date_conditions.append("publication_date >= @start_date")
-            if end_date is not None:
-                date_conditions.append("publication_date <= @end_date")
-
-            date_filter = ""
-            if date_conditions:
-                date_filter = "AND " + " AND ".join(date_conditions)
-
-            sql = f"""
-            SELECT
-                publication_number,
-                title_localized,
-                publication_date,
-                inventor_harmonized,
-                assignee_harmonized,
-                country_code
-            FROM `{self.dataset_id}.{GooglePatentsTables.PUBLICATIONS}`
-            WHERE
-                country_code = @country
-                AND EXISTS (
-                    SELECT 1 FROM UNNEST(assignee_harmonized) AS asn
-                    WHERE LOWER(asn.name) LIKE @assignee_name
-                )
-                {date_filter}
-            ORDER BY publication_date DESC
-            LIMIT @limit
-            OFFSET @offset
-            """
-
-            parameters = [
-                bigquery.ScalarQueryParameter("country", "STRING", country),
-                bigquery.ScalarQueryParameter(
-                    "assignee_name", "STRING", f"%{assignee_name.lower()}%"
-                ),
-                bigquery.ScalarQueryParameter("limit", "INT64", limit),
-                bigquery.ScalarQueryParameter("offset", "INT64", offset),
-            ]
-
-            # Add date parameters if provided
-            if start_date is not None:
-                parameters.append(
-                    bigquery.ScalarQueryParameter("start_date", "INT64", start_date)
-                )
-            if end_date is not None:
-                parameters.append(
-                    bigquery.ScalarQueryParameter("end_date", "INT64", end_date)
-                )
-
-            results = await self.query_async(sql, parameters)
-
-            return {
-                "success": True,
-                "count": len(results),
-                "assignee": assignee_name,
-                "start_date": start_date,
-                "end_date": end_date,
-                "results": results,
-            }
-
-        except Exception as e:
-            logger.error(f"Error searching by assignee: {str(e)}")
-            return ApiError.create(
-                message=f"Failed to search by assignee: {str(e)}",
-                status_code=500,
-            )
-
-    async def search_by_cpc(
-        self,
-        cpc_code: str,
-        country: str = "US",
-        limit: int = 100,
-        offset: int = 0,
-        start_date: Optional[int] = None,
-        end_date: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """
-        Search patents by CPC (Cooperative Patent Classification) code.
-
-        Args:
-            cpc_code: CPC code to search for (e.g., G06N3/08)
-            country: Country code (US, EP, WO, JP, CN, etc.)
-            limit: Maximum number of results to return
-            offset: Number of results to skip (for pagination)
-            start_date: Optional start date for publication_date filter (YYYYMMDD format, e.g., 20220101)
-            end_date: Optional end date for publication_date filter (YYYYMMDD format, e.g., 20251231)
-
-        Returns:
-            Dictionary containing search results
-        """
-        try:
-            # Build date filter conditions
-            date_conditions = []
-            if start_date is not None:
-                date_conditions.append("publication_date >= @start_date")
-            if end_date is not None:
-                date_conditions.append("publication_date <= @end_date")
-
-            date_filter = ""
-            if date_conditions:
-                date_filter = "AND " + " AND ".join(date_conditions)
-
-            sql = f"""
-            SELECT
-                publication_number,
-                title_localized,
-                publication_date,
-                inventor_harmonized,
-                assignee_harmonized,
-                cpc,
-                country_code
-            FROM `{self.dataset_id}.{GooglePatentsTables.PUBLICATIONS}`
-            WHERE
-                country_code = @country
-                AND EXISTS (
-                    SELECT 1 FROM UNNEST(cpc) AS c
-                    WHERE c.code LIKE @cpc_code
-                )
-                {date_filter}
-            ORDER BY publication_date DESC
-            LIMIT @limit
-            OFFSET @offset
-            """
-
-            parameters = [
-                bigquery.ScalarQueryParameter("country", "STRING", country),
-                bigquery.ScalarQueryParameter("cpc_code", "STRING", f"{cpc_code}%"),
-                bigquery.ScalarQueryParameter("limit", "INT64", limit),
-                bigquery.ScalarQueryParameter("offset", "INT64", offset),
-            ]
-
-            # Add date parameters if provided
-            if start_date is not None:
-                parameters.append(
-                    bigquery.ScalarQueryParameter("start_date", "INT64", start_date)
-                )
-            if end_date is not None:
-                parameters.append(
-                    bigquery.ScalarQueryParameter("end_date", "INT64", end_date)
-                )
-
-            results = await self.query_async(sql, parameters)
-
-            return {
-                "success": True,
-                "count": len(results),
-                "cpc_code": cpc_code,
-                "start_date": start_date,
-                "end_date": end_date,
-                "results": results,
-            }
-
-        except Exception as e:
-            logger.error(f"Error searching by CPC code: {str(e)}")
-            return ApiError.create(
-                message=f"Failed to search by CPC code: {str(e)}",
-                status_code=500,
-            )
-
-    async def close(self):
-        """Clean up resources."""
-        try:
-            self.executor.shutdown(wait=True)
-            if self.client:
-                self.client.close()
-            logger.info("Google BigQuery client closed successfully")
-        except Exception as e:
-            logger.error(f"Error closing BigQuery client: {str(e)}")
+        return format_results(tool, args, rows)

@@ -1,2 +1,1 @@
-"""Namespace package."""
-__import__("pkg_resources").declare_namespace(__name__)
+"""Source tree for the patent MCP server."""
