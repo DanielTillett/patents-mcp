@@ -408,6 +408,34 @@ async def test_slow_session_finishes_without_restarting(offline, monkeypatch):
     assert offline.call_count == 3
 
 
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("ppubs_get_full_document", {"guid": "US-6103599-A", "source_type": "USPAT"}),
+        ("ppubs_get_patent_by_number", {"patent_number": "US-6103599-A"}),
+    ],
+)
+async def test_slow_session_and_document_share_one_budget(offline, monkeypatch, method, params):
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+
+    async def respond(request):
+        nonlocal elapsed
+        if request.url.path.endswith(("/session", "/US-6103599-A")):
+            elapsed += 41
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        return search_response(request)
+
+    offline.side_effect = respond
+    result = await invoke(method=method, **params)
+    assert result["claimsHtml"] == "example"
+    assert offline.call_count == 3
+    assert offline.call_args.args[0].extensions["timeout"]["read"] >= 41
+
+
 async def test_complete_grant_identifier_skips_search(offline):
     offline.side_effect = search_response
     result = await invoke(method="ppubs_get_patent_by_number", patent_number="US-6103599-A")

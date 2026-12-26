@@ -15,6 +15,7 @@ class Config:
     API_BASE_URL = os.getenv("API_BASE_URL", "https://api.uspto.gov").rstrip("/")
     USER_AGENT = os.getenv("USER_AGENT", "patent-mcp-server/0.3.0")
     REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "30"))
+    PUBLIC_SEARCH_READ_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "60"))
     PRINT_TIMEOUT = float(os.getenv("PRINT_TIMEOUT", "45"))
     GOOGLE_CLOUD_PROJECT = os.getenv("GOOGLE_CLOUD_PROJECT")
     BIGQUERY_DATASET = os.getenv("BIGQUERY_DATASET", "patents-public-data.patents")

@@ -12,7 +12,7 @@ from ..config import config
 from ..util.errors import PatentError
 from ..util.http import client, payload, request
 
-PUBLIC_SEARCH_DEADLINE_SECONDS = 40
+PUBLIC_SEARCH_DEADLINE_SECONDS = 110
 TEMPLATE = Path(__file__).parent.parent / "json" / "search_query.json"
 SEARCHES = {"ppubs_search_patents": "USPAT", "ppubs_search_applications": "US-PGPUB"}
 
@@ -159,6 +159,8 @@ async def execute(method: str, args: dict) -> dict:
 
 async def _public_search(method, args, number):
     async with client(config.PPUBS_BASE_URL) as http:
+        # Session creation and document retrieval can each take tens of seconds.
+        http.timeout = httpx.Timeout(config.REQUEST_TIMEOUT, read=config.PUBLIC_SEARCH_READ_TIMEOUT)
         http.headers.update(
             {
                 "Origin": config.PPUBS_BASE_URL,
