@@ -312,3 +312,26 @@ async def test_international_numbers_and_empty_search(offline):
     assert offline.call_args.args[0].url.path.endswith("/PCTUS2004027676")
     result = await invoke(method="search_applications", q="example", failure=True)
     assert "no matching records" in result["message"]
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ({"numFound": 7, "patents": None}, None),
+        ({"numFound": 0, "patents": None}, []),
+        ({"numFound": 1, "patents": None, "docs": [{"guid": "one"}]}, [{"guid": "one"}]),
+    ],
+)
+def test_null_patent_collection(monkeypatch, body, expected):
+    from patent_mcp_server.uspto import ppubs_uspto_gov as ppubs
+
+    async def respond(*args, **kwargs):
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(ppubs, "request", respond)
+    query = ppubs.PpubsClient(None).run_query("test", "USPAT")
+    if expected is None:
+        with pytest.raises(ppubs.PatentError, match="Unexpected patent search response"):
+            asyncio.run(query)
+    else:
+        assert asyncio.run(query)["patents"] == expected

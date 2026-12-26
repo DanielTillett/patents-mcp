@@ -76,12 +76,17 @@ class PpubsClient:
         result = payload(
             await request(self.http, "POST", "/api/searches/searchWithBeFamily", json=data)
         )
-        records = result.get("patents") or result.get("docs") or []
-        if not isinstance(records, list) or not any(
-            k in result for k in ("patents", "docs", "numFound", "total")
-        ):
+        records = result.get("patents")
+        if records is None:
+            records = result.get("docs")
+        if records is None and result.get("numFound", result.get("total")) == 0:
+            return {**result, "patents": []}
+        if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
             raise PatentError("Unexpected patent search response.", 502)
-        return result
+        total = result.get("numFound", result.get("total"))
+        if isinstance(total, int) and start < total and not records:
+            raise PatentError("Incomplete patent search response.", 502)
+        return {**result, "patents": records}
 
     async def lookup(self, number):
         result = await self.run_query(f'("{number}").pn.', "USPAT", limit=5)
