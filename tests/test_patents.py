@@ -156,8 +156,6 @@ def search_response(request):
             200, json={"userCase": {"caseId": 3}}, headers={"X-Access-Token": "test"}
         )
     assert request.headers["X-Access-Token"] == "test"
-    if request.url.path.endswith("/counts"):
-        return httpx.Response(200, json={"numFound": 1})
     if request.url.path.endswith("/searchWithBeFamily"):
         data = json.loads(request.content)
         query = data["query"]
@@ -212,7 +210,7 @@ async def test_pdf_and_bad_responses(offline):
         await invoke(**args, failure=True)
 
 
-async def test_count_failure_stops_search(offline):
+async def test_search_rate_limit_stops_search(offline):
     offline.side_effect = [
         httpx.Response(200),
         httpx.Response(200, json={"userCase": {"caseId": 3}}, headers={"X-Access-Token": "test"}),
@@ -338,7 +336,7 @@ async def test_null_patent_collection(monkeypatch, body, expected):
             assert (await query)["patents"] == expected
 
 
-@pytest.mark.parametrize("step", ["/session", "/counts", "/searchWithBeFamily", "/US-6103599-A"])
+@pytest.mark.parametrize("step", ["/session", "/searchWithBeFamily", "/US-6103599-A"])
 async def test_grant_lookup_retries_only_stalled_step(offline, step):
     paths = []
 
@@ -353,7 +351,7 @@ async def test_grant_lookup_retries_only_stalled_step(offline, step):
     with patch("asyncio.sleep", return_value=None):
         grant = await invoke(method="ppubs_get_patent_by_number", patent_number="6103599")
     assert grant["claimsHtml"] == "example"
-    assert len(paths) == 6
+    assert len(paths) == 5
     assert sum(path.endswith(step) for path in paths) == 2
 
 
@@ -411,11 +409,13 @@ async def test_slow_session_finishes_without_restarting(offline, monkeypatch):
 @pytest.mark.parametrize(
     ("method", "params"),
     [
+        ("ppubs_search_patents", {"query": "one", "limit": 1}),
+        ("ppubs_search_applications", {"query": "two", "limit": 1}),
         ("ppubs_get_full_document", {"guid": "US-6103599-A", "source_type": "USPAT"}),
         ("ppubs_get_patent_by_number", {"patent_number": "US-6103599-A"}),
     ],
 )
-async def test_slow_session_and_document_share_one_budget(offline, monkeypatch, method, params):
+async def test_slow_session_and_result_share_one_budget(offline, monkeypatch, method, params):
     loop = asyncio.get_running_loop()
     clock = loop.time
     elapsed = 0
@@ -423,17 +423,30 @@ async def test_slow_session_and_document_share_one_budget(offline, monkeypatch, 
 
     async def respond(request):
         nonlocal elapsed
-        if request.url.path.endswith(("/session", "/US-6103599-A")):
-            elapsed += 41
+        if request.url.path.endswith(("/session", "/searchWithBeFamily", "/US-6103599-A")):
+            delay = 162 if request.url.path.endswith("/session") else 30
+            read = request.extensions["timeout"]["read"]
+            if read is not None and read < delay:
+                raise httpx.ReadTimeout("response would arrive after read timeout")
+            elapsed += delay
             await asyncio.sleep(0)
             await asyncio.sleep(0)
         return search_response(request)
 
     offline.side_effect = respond
     result = await invoke(method=method, **params)
-    assert result["claimsHtml"] == "example"
+    if "query" in params:
+        assert result["patents"][0]["guid"] == "US-6103599-A"
+    else:
+        assert result["claimsHtml"] == "example"
     assert offline.call_count == 3
-    assert offline.call_args.args[0].extensions["timeout"]["read"] >= 41
+
+
+async def test_operator_can_set_a_shorter_public_search_timeout(offline, monkeypatch):
+    monkeypatch.setattr(config, "PUBLIC_SEARCH_READ_TIMEOUT", 12)
+    offline.side_effect = search_response
+    await invoke(method="ppubs_search_patents", query="one", limit=1)
+    assert all(call.args[0].extensions["timeout"]["read"] == 12 for call in offline.call_args_list)
 
 
 async def test_complete_grant_identifier_skips_search(offline):
@@ -456,4 +469,4 @@ async def test_missing_grant_kind_falls_back_to_number_search(offline):
     offline.side_effect = respond
     result = await invoke(method="ppubs_get_patent_by_number", patent_number="US-6103599-B1")
     assert result["claimsHtml"] == "example"
-    assert offline.call_count == 6
+    assert offline.call_count == 5

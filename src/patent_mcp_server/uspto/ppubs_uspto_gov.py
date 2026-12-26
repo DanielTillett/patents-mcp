@@ -12,7 +12,7 @@ from ..config import config
 from ..util.errors import PatentError
 from ..util.http import client, payload, request
 
-PUBLIC_SEARCH_DEADLINE_SECONDS = 110
+PUBLIC_SEARCH_DEADLINE_SECONDS = 270
 TEMPLATE = Path(__file__).parent.parent / "json" / "search_query.json"
 SEARCHES = {"ppubs_search_patents": "USPAT", "ppubs_search_applications": "US-PGPUB"}
 
@@ -84,9 +84,7 @@ class PpubsClient:
             plurals=expand_plurals,
             britishEquivalents=british_equivalents,
         )
-        counts = await self._request("POST", "/api/searches/counts", json=data["query"])
-        if counts.content and counts.content.lstrip().startswith(b"{"):
-            payload(counts)
+        # The search response already includes the counts for this query.
         result = payload(await self._request("POST", "/api/searches/searchWithBeFamily", json=data))
         records = result.get("patents")
         if records is None:
@@ -159,7 +157,8 @@ async def execute(method: str, args: dict) -> dict:
 
 async def _public_search(method, args, number):
     async with client(config.PPUBS_BASE_URL) as http:
-        # Session creation and document retrieval can each take tens of seconds.
+        # Session creation can take several minutes. By default the enclosing
+        # lookup deadline bounds reads so a slow response is not restarted.
         http.timeout = httpx.Timeout(config.REQUEST_TIMEOUT, read=config.PUBLIC_SEARCH_READ_TIMEOUT)
         http.headers.update(
             {

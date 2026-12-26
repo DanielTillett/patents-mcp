@@ -2,6 +2,9 @@
 
 import asyncio
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import datetime
 
 from google.api_core.exceptions import GoogleAPIError
@@ -127,8 +130,37 @@ def format_results(tool, args, rows):
     }
 
 
+# Query workers can all be blocked in result() when a cancellation arrives.
+_cancellations = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bigquery-cancel")
+
+
+class _QueryState:
+    """Hand cancellation from the MCP event loop to one blocking query."""
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.lock = threading.Lock()
+        self.job = None
+
+    def register(self, job):
+        with self.lock:
+            self.job = job
+        if self.cancelled.is_set():
+            self.cancel_job()
+            raise asyncio.CancelledError
+
+    def cancel_job(self):
+        with self.lock:
+            job, self.job = self.job, None
+        if job is not None:
+            # The caller must still observe cancellation or the original timeout.
+            with suppress(Exception):
+                job.cancel()
+
+
 class GoogleBigQueryClient:
-    def _execute(self, sql, params, *, dry_run=False):
+    def _execute(self, sql, params, *, dry_run=False, state=None):
+        state = state or _QueryState()
         if not config.GOOGLE_CLOUD_PROJECT:
             raise PatentError(
                 "Configure GOOGLE_CLOUD_PROJECT and Google application credentials to use BigQuery.",
@@ -167,11 +199,14 @@ class GoogleBigQueryClient:
                         f"Estimated scan of {estimate} bytes exceeds the {config.BIGQUERY_MAX_BYTES_BILLED} byte cap. No query was run.",
                         413,
                     )
+                if state.cancelled.is_set():
+                    raise asyncio.CancelledError
                 job = client.query(sql, job_config=settings, timeout=timeout)
+                state.register(job)
                 try:
                     return [dict(row) for row in job.result(timeout=timeout)]
                 except TimeoutError:
-                    job.cancel()
+                    state.cancel_job()
                     raise
         except TimeoutError as exc:
             raise PatentError("BigQuery timed out.", 504) from exc
@@ -182,9 +217,15 @@ class GoogleBigQueryClient:
 
     async def execute(self, tool: str, args: dict) -> dict:
         sql, params = build_query(tool, args)
-        rows = await asyncio.to_thread(
-            self._execute, sql, params, dry_run=args.get("dry_run", False)
-        )
+        state = _QueryState()
+        try:
+            rows = await asyncio.to_thread(
+                self._execute, sql, params, dry_run=args.get("dry_run", False), state=state
+            )
+        except asyncio.CancelledError:
+            state.cancelled.set()
+            _cancellations.submit(state.cancel_job)
+            raise
         if isinstance(rows, dict):
             return rows
         return format_results(tool, args, rows)
