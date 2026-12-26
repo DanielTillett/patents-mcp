@@ -123,7 +123,7 @@ Call `uspto_patents` with a `method` and its fields. Successful calls return JSO
 
 Public Search groups documents by family. Compare `totalResults` and `numberOfFamilies`. In a live test, `numFound` counted families while `patents` contained individual grants. Check continuations separately for a comprehensive search.
 
-For example, `{"method":"ppubs_get_patent_by_number","patent_number":"6103599"}` returns the full grant. Public Search and PDF access depend on the availability of USPTO web services. Downloads are limited to 32 MiB before base64 encoding. The default request timeout is 30 seconds. A complete grant identifier such as `US-6103599-A` lets the server request the document directly. Public Search allows 40 seconds for the whole lookup, including up to two retries across all steps. While retries remain, each attempt has a 15-second limit. PDF downloads have a separate 45-second deadline.
+For example, `{"method":"ppubs_get_patent_by_number","patent_number":"6103599"}` returns the full grant. Public Search and PDF access depend on the availability of USPTO web services. Downloads are limited to 32 MiB before base64 encoding. The default request timeout is 30 seconds. A complete grant identifier such as `US-6103599-A` lets the server request the document directly. Public Search allows 40 seconds for the whole lookup, including up to two retries across all steps. A slow response can continue until the request times out or the lookup reaches its deadline. Only timeouts and HTTP 504 responses trigger retries. PDF downloads have a separate 45-second deadline.
 
 ## Google Patents
 

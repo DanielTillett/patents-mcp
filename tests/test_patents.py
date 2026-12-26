@@ -378,7 +378,7 @@ async def test_public_search_deadline_returns_a_tool_error(monkeypatch):
     async def stalled(*args, **kwargs):
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(ppubs, "PUBLIC_SEARCH_TIMEOUT", 0.02)
+    monkeypatch.setattr(ppubs, "PUBLIC_SEARCH_DEADLINE_SECONDS", 0.02)
     monkeypatch.setattr(ppubs, "request", stalled)
     result = await invoke(
         method="ppubs_get_patent_by_number", patent_number="6103599", failure=True
@@ -387,25 +387,25 @@ async def test_public_search_deadline_returns_a_tool_error(monkeypatch):
     assert "deadline" in result["message"]
 
 
-async def test_stalled_public_search_request_recovers(monkeypatch):
-    from patent_mcp_server.uspto import ppubs_uspto_gov as ppubs
+async def test_slow_session_finishes_without_restarting(offline, monkeypatch):
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed_seconds = 0
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed_seconds)
 
-    calls = 0
+    async def respond(request):
+        nonlocal elapsed_seconds
+        if request.url.path.endswith("/session"):
+            # Advance past the former 15-second cap and let due timers run.
+            elapsed_seconds += 16
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        return search_response(request)
 
-    async def stalled_once(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            await asyncio.Event().wait()
-        return httpx.Response(200)
-
-    monkeypatch.setattr(ppubs, "ATTEMPT_TIMEOUT", 0.1)
-    monkeypatch.setattr(ppubs, "request", stalled_once)
-    async with httpx.AsyncClient() as client:
-        with patch("asyncio.sleep", return_value=None):
-            response = await ppubs.PpubsClient(client)._request("GET", "/pubwebapp/")
-    assert response.status_code == 200
-    assert calls == 2
+    offline.side_effect = respond
+    result = await invoke(method="ppubs_get_patent_by_number", patent_number="US-6103599-A")
+    assert result["claimsHtml"] == "example"
+    assert offline.call_count == 3
 
 
 async def test_complete_grant_identifier_skips_search(offline):

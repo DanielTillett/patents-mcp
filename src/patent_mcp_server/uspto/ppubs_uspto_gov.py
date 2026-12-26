@@ -12,8 +12,7 @@ from ..config import config
 from ..util.errors import PatentError
 from ..util.http import client, payload, request
 
-PUBLIC_SEARCH_TIMEOUT = 40
-ATTEMPT_TIMEOUT = 15
+PUBLIC_SEARCH_DEADLINE_SECONDS = 40
 TEMPLATE = Path(__file__).parent.parent / "json" / "search_query.json"
 SEARCHES = {"ppubs_search_patents": "USPAT", "ppubs_search_applications": "US-PGPUB"}
 
@@ -39,20 +38,16 @@ class PpubsClient:
         self.retries_left = 2
 
     async def _request(self, method, path, **kwargs):
-        # Share the retry budget across the lookup. Keep successful steps and
-        # retry only the stalled public search request in this client's session.
-        while self.retries_left:
+        # Let HTTPX time out inactive requests. The lookup deadline also bounds
+        # slow responses, retries and backoff across all steps in this session.
+        while True:
             try:
-                async with asyncio.timeout(ATTEMPT_TIMEOUT):
-                    return await request(self.http, method, path, **kwargs)
-            except TimeoutError:
-                pass
+                return await request(self.http, method, path, **kwargs)
             except PatentError as exc:
-                if exc.status != 504:
+                if exc.status != 504 or not self.retries_left:
                     raise
             self.retries_left -= 1
             await asyncio.sleep(0.5 if self.retries_left else 1)
-        return await request(self.http, method, path, **kwargs)
 
     async def start(self):
         await self._request("GET", "/pubwebapp/")
@@ -156,7 +151,7 @@ async def execute(method: str, args: dict) -> dict:
         identifier(args["guid"])
     # Leave time for the MCP client to receive a structured timeout error.
     try:
-        async with asyncio.timeout(PUBLIC_SEARCH_TIMEOUT):
+        async with asyncio.timeout(PUBLIC_SEARCH_DEADLINE_SECONDS):
             return await _public_search(method, args, number)
     except TimeoutError as exc:
         raise PatentError("USPTO Public Search deadline exceeded.", 504) from exc
