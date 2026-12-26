@@ -12,6 +12,8 @@ from ..config import config
 from ..util.errors import PatentError
 from ..util.http import client, payload, request
 
+PUBLIC_SEARCH_TIMEOUT = 40
+ATTEMPT_TIMEOUT = 15
 TEMPLATE = Path(__file__).parent.parent / "json" / "search_query.json"
 SEARCHES = {"ppubs_search_patents": "USPAT", "ppubs_search_applications": "US-PGPUB"}
 
@@ -34,11 +36,28 @@ class PpubsClient:
     def __init__(self, http: httpx.AsyncClient):
         self.http = http
         self.case_id = None
+        self.retries_left = 2
+
+    async def _request(self, method, path, **kwargs):
+        # Share the retry budget across the lookup. Keep successful steps and
+        # retry only the stalled public search request in this client's session.
+        while self.retries_left:
+            try:
+                async with asyncio.timeout(ATTEMPT_TIMEOUT):
+                    return await request(self.http, method, path, **kwargs)
+            except TimeoutError:
+                pass
+            except PatentError as exc:
+                if exc.status != 504:
+                    raise
+            self.retries_left -= 1
+            await asyncio.sleep(0.5 if self.retries_left else 1)
+        return await request(self.http, method, path, **kwargs)
 
     async def start(self):
-        await request(self.http, "GET", "/pubwebapp/")
-        response = await request(
-            self.http, "POST", "/api/users/me/session", json=-1, headers={"X-Access-Token": "null"}
+        await self._request("GET", "/pubwebapp/")
+        response = await self._request(
+            "POST", "/api/users/me/session", json=-1, headers={"X-Access-Token": "null"}
         )
         case = payload(response).get("userCase")
         token = response.headers.get("X-Access-Token")
@@ -70,12 +89,10 @@ class PpubsClient:
             plurals=expand_plurals,
             britishEquivalents=british_equivalents,
         )
-        counts = await request(self.http, "POST", "/api/searches/counts", json=data["query"])
+        counts = await self._request("POST", "/api/searches/counts", json=data["query"])
         if counts.content and counts.content.lstrip().startswith(b"{"):
             payload(counts)
-        result = payload(
-            await request(self.http, "POST", "/api/searches/searchWithBeFamily", json=data)
-        )
+        result = payload(await self._request("POST", "/api/searches/searchWithBeFamily", json=data))
         records = result.get("patents")
         if records is None:
             records = result.get("docs")
@@ -106,8 +123,7 @@ class PpubsClient:
 
     async def get_document(self, guid, source_type):
         return payload(
-            await request(
-                self.http,
+            await self._request(
                 "GET",
                 f"/api/patents/highlight/{identifier(guid)}",
                 params={"queryId": 1, "source": source_type, "includeSections": True},
@@ -138,6 +154,15 @@ async def execute(method: str, args: dict) -> dict:
         return await download_pdf(number)
     if "guid" in args:
         identifier(args["guid"])
+    # Leave time for the MCP client to receive a structured timeout error.
+    try:
+        async with asyncio.timeout(PUBLIC_SEARCH_TIMEOUT):
+            return await _public_search(method, args, number)
+    except TimeoutError as exc:
+        raise PatentError("USPTO Public Search deadline exceeded.", 504) from exc
+
+
+async def _public_search(method, args, number):
     async with client(config.PPUBS_BASE_URL) as http:
         http.headers.update(
             {
@@ -152,5 +177,14 @@ async def execute(method: str, args: dict) -> dict:
             return await service.run_query(source=SEARCHES[method], **args)
         if method == "ppubs_get_full_document":
             return await service.get_document(**args)
+        # A complete grant identifier can go straight to the document endpoint.
+        # Keep number lookup for bare numbers and unrecognised kind codes.
+        guid = str(args["patent_number"]).strip().upper()
+        if re.fullmatch(r"US-[1-9]\d{0,7}-(?:A|B1|B2)", guid):
+            try:
+                return await service.get_document(guid, "USPAT")
+            except PatentError as exc:
+                if exc.status != 404:
+                    raise
         row = await service.lookup(number)
         return await service.get_document(row["guid"], row.get("type") or "USPAT")

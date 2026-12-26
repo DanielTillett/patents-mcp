@@ -322,16 +322,110 @@ async def test_international_numbers_and_empty_search(offline):
         ({"numFound": 1, "patents": None, "docs": [{"guid": "one"}]}, [{"guid": "one"}]),
     ],
 )
-def test_null_patent_collection(monkeypatch, body, expected):
+async def test_null_patent_collection(monkeypatch, body, expected):
     from patent_mcp_server.uspto import ppubs_uspto_gov as ppubs
 
     async def respond(*args, **kwargs):
         return httpx.Response(200, json=body)
 
     monkeypatch.setattr(ppubs, "request", respond)
-    query = ppubs.PpubsClient(None).run_query("test", "USPAT")
-    if expected is None:
-        with pytest.raises(ppubs.PatentError, match="Unexpected patent search response"):
-            asyncio.run(query)
-    else:
-        assert asyncio.run(query)["patents"] == expected
+    async with httpx.AsyncClient() as client:
+        query = ppubs.PpubsClient(client).run_query("test", "USPAT")
+        if expected is None:
+            with pytest.raises(ppubs.PatentError, match="Unexpected patent search response"):
+                await query
+        else:
+            assert (await query)["patents"] == expected
+
+
+@pytest.mark.parametrize("step", ["/session", "/counts", "/searchWithBeFamily", "/US-6103599-A"])
+async def test_grant_lookup_retries_only_stalled_step(offline, step):
+    paths = []
+
+    def respond(request):
+        path = request.url.path
+        paths.append(path)
+        if path.endswith(step) and paths.count(path) == 1:
+            raise httpx.ReadTimeout("stalled")
+        return search_response(request)
+
+    offline.side_effect = respond
+    with patch("asyncio.sleep", return_value=None):
+        grant = await invoke(method="ppubs_get_patent_by_number", patent_number="6103599")
+    assert grant["claimsHtml"] == "example"
+    assert len(paths) == 6
+    assert sum(path.endswith(step) for path in paths) == 2
+
+
+async def test_public_search_limits_retries_across_requests(offline):
+    def respond(request):
+        if offline.call_count in (1, 3, 4):
+            raise httpx.ConnectTimeout("stalled")
+        return search_response(request)
+
+    offline.side_effect = respond
+    with patch("asyncio.sleep", return_value=None):
+        result = await invoke(
+            method="ppubs_get_patent_by_number", patent_number="6103599", failure=True
+        )
+    assert result["status_code"] == 504
+    assert offline.call_count == 4
+
+
+async def test_public_search_deadline_returns_a_tool_error(monkeypatch):
+    from patent_mcp_server.uspto import ppubs_uspto_gov as ppubs
+
+    async def stalled(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ppubs, "PUBLIC_SEARCH_TIMEOUT", 0.02)
+    monkeypatch.setattr(ppubs, "request", stalled)
+    result = await invoke(
+        method="ppubs_get_patent_by_number", patent_number="6103599", failure=True
+    )
+    assert result["status_code"] == 504
+    assert "deadline" in result["message"]
+
+
+async def test_stalled_public_search_request_recovers(monkeypatch):
+    from patent_mcp_server.uspto import ppubs_uspto_gov as ppubs
+
+    calls = 0
+
+    async def stalled_once(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.Event().wait()
+        return httpx.Response(200)
+
+    monkeypatch.setattr(ppubs, "ATTEMPT_TIMEOUT", 0.1)
+    monkeypatch.setattr(ppubs, "request", stalled_once)
+    async with httpx.AsyncClient() as client:
+        with patch("asyncio.sleep", return_value=None):
+            response = await ppubs.PpubsClient(client)._request("GET", "/pubwebapp/")
+    assert response.status_code == 200
+    assert calls == 2
+
+
+async def test_complete_grant_identifier_skips_search(offline):
+    offline.side_effect = search_response
+    result = await invoke(method="ppubs_get_patent_by_number", patent_number="US-6103599-A")
+    assert result["claimsHtml"] == "example"
+    assert [call.args[0].url.path for call in offline.call_args_list] == [
+        "/pubwebapp/",
+        "/api/users/me/session",
+        "/api/patents/highlight/US-6103599-A",
+    ]
+
+
+async def test_missing_grant_kind_falls_back_to_number_search(offline):
+    def respond(request):
+        if request.url.path.endswith("/US-6103599-B1"):
+            return httpx.Response(404)
+        return search_response(request)
+
+    offline.side_effect = respond
+    result = await invoke(method="ppubs_get_patent_by_number", patent_number="US-6103599-B1")
+    assert result["claimsHtml"] == "example"
+    assert offline.call_count == 6
