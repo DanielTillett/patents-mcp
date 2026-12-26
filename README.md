@@ -1,18 +1,102 @@
 # Patents MCP server
 
-This [OpenPharma fork](https://github.com/openpharma-org/patents-mcp) exposes eight read-only tools over MCP stdio. Patent Public Search works without a key. The USPTO Open Data Portal and Google BigQuery need separate configuration.
+Search published patents and applications through USPTO services and optional Google BigQuery tools.
 
-## Setup
+Public Search works without a key. The Open Data Portal requires `USPTO_API_KEY`. Google queries can incur charges. Estimate the scan with `dry_run: true` before executing a query. Do not submit confidential material.
 
-Install Python 3.15 and uv. From this directory run the following commands.
+## Connect a client
+
+Use Python 3.15 and uv. Run these commands in the repository directory.
 
 ```sh
 uv sync --locked
 uv run --locked pytest
-uv run --locked patent-mcp-server
 ```
 
-An MCP client can launch `uv` with arguments `["--directory", "/absolute/path/to/patents-mcp", "run", "--locked", "patent-mcp-server"]`. The installed entry point and `python -m patent_mcp_server` both start the server. Only MCP traffic goes to stdout.
+Replace `/absolute/path/to` with the directory that contains your checkout. Add this entry to your client’s Model Context Protocol (MCP) configuration. The client starts the server over standard input and output.
+
+```json
+{
+  "mcpServers": {
+    "patents": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/absolute/path/to/patents-mcp",
+        "run",
+        "--locked",
+        "patent-mcp-server"
+      ]
+    }
+  }
+}
+```
+
+## Try a request
+
+Select `uspto_patents` in your MCP client. Pass this JSON as the tool arguments.
+
+```json
+{
+  "method": "ppubs_search_patents",
+  "query": "(\"6103599\").pn.",
+  "limit": 1
+}
+```
+
+## Use with BioClaw
+
+Set `PATENTS_MCP_SERVER_PATH` in BioClaw’s `.env` to the absolute path of this checkout. Run `npm run test:patents` from BioClaw to check the [whole suite](https://github.com/DanielTillett/bioclaw/blob/main/docs/servers.md). Prepare the other servers in the suite first.
+
+## Operation reference
+
+The server exposes 8 tools and 30 operations.
+
+### `uspto_patents`
+
+Pass one of these values in `method`. Use `tools/list` to check the input schema. Each row shows the other fields in one example request. A dash means the example used only `method`.
+
+| Method | Example fields |
+| --- | --- |
+| `ppubs_search_patents` | `query`, `limit` |
+| `ppubs_search_applications` | `query`, `limit` |
+| `ppubs_get_full_document` | `guid`, `source_type` |
+| `ppubs_get_patent_by_number` | `patent_number` |
+| `ppubs_download_patent_pdf` | `patent_number` |
+| `get_app` | `app_num` |
+| `get_app_metadata` | `app_num` |
+| `get_app_adjustment` | `app_num` |
+| `get_app_assignment` | `app_num` |
+| `get_app_attorney` | `app_num` |
+| `get_app_continuity` | `app_num` |
+| `get_app_foreign_priority` | `app_num` |
+| `get_app_transactions` | `app_num` |
+| `get_app_documents` | `app_num` |
+| `get_app_associated_documents` | `app_num` |
+| `search_applications` | `q`, `limit` |
+| `search_applications_post` | `q`, `limit` |
+| `download_applications` | `q`, `limit` |
+| `download_applications_post` | `q`, `limit` |
+| `get_status_codes` | `q`, `limit` |
+| `get_status_codes_post` | `q`, `limit` |
+| `search_datasets` | `q`, `limit` |
+| `get_dataset_product` | `product_id`, `limit` |
+
+### Other tools
+
+These tools take arguments directly. Use `tools/list` for the full schema. A dash means that the schema has no required fields.
+
+| Tool | Required fields |
+| --- | --- |
+| `google_search_patents` | `query` |
+| `google_search_by_inventor` | `inventor_name` |
+| `google_search_by_assignee` | `assignee_name` |
+| `google_search_by_cpc` | `cpc_code` |
+| `google_get_patent` | `publication_number` |
+| `google_get_patent_claims` | `publication_number` |
+| `google_get_patent_description` | `publication_number` |
+
+## Provider settings
 
 Pass settings through the environment or an untracked `.env` in the checkout. Keep credentials out of source control. Search terms go to the selected provider. Do not submit unpublished or confidential information without permission.
 
