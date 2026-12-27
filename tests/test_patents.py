@@ -470,3 +470,46 @@ async def test_missing_grant_kind_falls_back_to_number_search(offline):
     result = await invoke(method="ppubs_get_patent_by_number", patent_number="US-6103599-B1")
     assert result["claimsHtml"] == "example"
     assert offline.call_count == 5
+
+
+@pytest.mark.parametrize(
+    ("step", "seconds"),
+    [("/pubwebapp/", 45), ("/session", 180), ("/US-6103599-A", 90)],
+)
+async def test_stalled_step_retries_before_public_search_deadline(
+    offline, monkeypatch, step, seconds
+):
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+    paths = []
+    sleep = asyncio.sleep
+
+    async def respond(request):
+        nonlocal elapsed
+        path = request.url.path
+        paths.append(path)
+        if path.endswith(step) and paths.count(path) == 1:
+            elapsed += seconds + 1
+            await sleep(0)
+            await sleep(0)
+            pytest.fail("Stalled step was not cancelled")
+        return search_response(request)
+
+    offline.side_effect = respond
+    with patch("asyncio.sleep", return_value=None):
+        result = await invoke(method="ppubs_get_patent_by_number", patent_number="US-6103599-A")
+    assert result["claimsHtml"] == "example"
+    assert len(paths) == 4
+    assert sum(path.endswith(step) for path in paths) == 2
+
+
+async def test_cancelled_lookup_does_not_retry(offline):
+    async def cancel(request):
+        raise asyncio.CancelledError
+
+    offline.side_effect = cancel
+    with pytest.raises(asyncio.CancelledError):
+        await invoke(method="ppubs_get_patent_by_number", patent_number="US-6103599-A")
+    assert offline.call_count == 1

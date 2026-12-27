@@ -125,7 +125,7 @@ Public Search groups documents by family. Compare `totalResults` and `numberOfFa
 
 For example, `{"method":"ppubs_get_patent_by_number","patent_number":"6103599"}` returns the full grant. Public Search and PDF access depend on the availability of USPTO web services. Downloads are limited to 32 MiB before base64 encoding. A complete grant identifier such as `US-6103599-A` lets the server request the document directly.
 
-Public Search reads the counts from the search response. Session setup, retrieval and up to two retries share a 270-second deadline. A slow read can use the remaining time. Set the MCP caller timeout to at least 300 seconds. Other request timeouts default to 30 seconds. Setting `REQUEST_TIMEOUT` overrides that default and adds a read timeout to Public Search. The overall deadline still applies. Only timeouts and HTTP 504 responses trigger retries. PDF downloads have a separate 45-second deadline.
+Public Search reads the counts from the search response. Session setup, retrieval and up to two retries share a 270-second deadline. While retries remain, opening the search page allows 45 seconds, session creation allows 180 seconds and each result request allows 90 seconds. A stalled step retries without repeating completed steps. The last attempt can use the remaining time. Set the MCP caller timeout to at least 300 seconds. Other request timeouts default to 30 seconds. Setting `REQUEST_TIMEOUT` overrides that default and adds a read timeout to Public Search. The overall deadline still applies. Only timeouts and HTTP 504 responses trigger retries. PDF downloads have a separate 45-second deadline.
 
 ## Google Patents
 

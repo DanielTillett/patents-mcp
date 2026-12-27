@@ -13,6 +13,9 @@ from ..util.errors import PatentError
 from ..util.http import client, payload, request
 
 PUBLIC_SEARCH_DEADLINE_SECONDS = 270
+# Reserve time for another attempt without interrupting slow session creation.
+STEP_TIMEOUTS = {"/pubwebapp/": 45, "/api/users/me/session": 180}
+RESULT_TIMEOUT_SECONDS = 90
 TEMPLATE = Path(__file__).parent.parent / "json" / "search_query.json"
 SEARCHES = {"ppubs_search_patents": "USPAT", "ppubs_search_applications": "US-PGPUB"}
 
@@ -38,11 +41,15 @@ class PpubsClient:
         self.retries_left = 2
 
     async def _request(self, method, path, **kwargs):
-        # Let HTTPX time out inactive requests. The lookup deadline also bounds
-        # slow responses, retries and backoff across all steps in this session.
+        limit = STEP_TIMEOUTS.get(path, RESULT_TIMEOUT_SECONDS)
         while True:
             try:
-                return await request(self.http, method, path, **kwargs)
+                # Let the final attempt use the remaining lookup deadline.
+                async with asyncio.timeout(limit if self.retries_left else None):
+                    return await request(self.http, method, path, **kwargs)
+            except TimeoutError:
+                if not self.retries_left:
+                    raise
             except PatentError as exc:
                 if exc.status != 504 or not self.retries_left:
                     raise
@@ -157,8 +164,7 @@ async def execute(method: str, args: dict) -> dict:
 
 async def _public_search(method, args, number):
     async with client(config.PPUBS_BASE_URL) as http:
-        # Session creation can take several minutes. By default the enclosing
-        # lookup deadline bounds reads so a slow response is not restarted.
+        # A configured HTTPX read timeout can expire before the step deadline.
         http.timeout = httpx.Timeout(config.REQUEST_TIMEOUT, read=config.PUBLIC_SEARCH_READ_TIMEOUT)
         http.headers.update(
             {
